@@ -1,0 +1,43 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "confirm": {
+        "title": "Sony BRAVIA Theatre",
+        "description": "添加 {name}（{address}）？集成会尝试建立加密连接并自动配对。ESPHome 蓝牙代理需要支持配对的固件（2026.11 或更新版本）。设备地址轮换后会按广播自动重新发现。"
+      },
+      "user": {
+        "title": "选择回音壁",
+        "description": "发现 {found} 台候选设备。",
+        "data": {
+          "address": "设备"
+        }
+      }
+    },
+    "abort": {
+      "no_devices_found": "没有发现回音壁。请确认回音壁已上电，并处于可连接状态。",
+      "already_configured": "该设备已经配置过了。"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "连接方式",
+        "description": "选择连接策略。指定适配器时，下一步选择要用于连接和配对的蓝牙适配器。",
+        "data": {
+          "mode": "连接方式"
+        }
+      },
+      "adapter": {
+        "title": "选择蓝牙适配器",
+        "description": "HA 会从所有适配器接收广播并跟踪最新地址；蓝牙连接和配对只使用所选适配器。所选适配器不可连接时，不会切换到其他适配器。",
+        "data": {
+          "adapter": "蓝牙适配器"
+        }
+      }
+    },
+    "abort": {
+      "no_adapters_found": "暂时没有可用的蓝牙适配器。请确认 HA 已收到回音壁广播后重试。"
+    }
+  }
+}

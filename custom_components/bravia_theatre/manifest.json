@@ -1,0 +1,21 @@
+{
+    "domain": "bravia_theatre",
+    "name": "Sony BRAVIA Theatre",
+    "codeowners": ["@sleikang"],
+    "config_flow": true,
+    "dependencies": ["bluetooth", "bluetooth_adapters"],
+    "documentation": "https://github.com/sleikang/bravia_theatre_ha",
+    "integration_type": "device",
+    "iot_class": "local_polling",
+    "requirements": ["bleak-retry-connector>=3.5.0"],
+    "version": "0.9.3",
+    "bluetooth": [
+        {
+            "local_name": "LE_*",
+            "service_uuid": "5b833e25-6bc7-4802-8e9a-723ceca4bd8f"
+        },
+        {
+            "service_uuid": "5b833e25-6bc7-4802-8e9a-723ceca4bd8f"
+        }
+    ]
+}
