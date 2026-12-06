@@ -31,6 +31,7 @@ from .const import (
 from .attributes import parse_attributes
 from .protocol import (
     FrameParser,
+    TYPE_ACK,
     _field_bytes,
     build_frame,
     exec_bool,
@@ -42,6 +43,7 @@ from .protocol import (
 _LOGGER = logging.getLogger(__name__)
 
 CHUNK = 20  # safe for any negotiated MTU; the app itself uses 20
+ACK_TIMEOUT = 3.0
 
 # The speaker only answers on an encrypted (bonded) link, so a plain connect is
 # not enough - but the transport still has to survive RPA rotation and the
@@ -59,6 +61,24 @@ except ImportError:  # very old HA without the helper
     _SUPPORTS_BLE_DEVICE_CALLBACK = False
 except (TypeError, ValueError):  # pragma: no cover - builtin/C function
     _SUPPORTS_BLE_DEVICE_CALLBACK = False
+
+
+if BleakClientWithServiceCache is not None:
+
+    class _TimedBleakClientWithServiceCache(BleakClientWithServiceCache):
+        """Clamp bleak-retry-connector's hard-coded 20s connect timeout."""
+
+        def __init__(self, *args, connect_timeout: float = CONNECT_TIMEOUT, **kwargs):
+            self._connect_timeout = max(10.0, min(float(connect_timeout), 30.0))
+            super().__init__(*args, **kwargs)
+
+        async def connect(self, *args, **kwargs) -> None:
+            requested = kwargs.get("timeout", self._connect_timeout)
+            kwargs["timeout"] = min(float(requested), self._connect_timeout)
+            await super().connect(*args, **kwargs)
+
+else:  # pragma: no cover - dependency is declared in manifest.json
+    _TimedBleakClientWithServiceCache = None
 
 
 class BraviaTheatreError(Exception):
@@ -92,6 +112,7 @@ class BraviaTheatreClient:
         on_state: Callable[[dict], None],
         address: str = "",
         on_link_down: Callable[[], None] | None = None,
+        connect_timeout: float = CONNECT_TIMEOUT,
     ) -> None:
         self._resolve = resolve
         # 同步版解析，给 establish_connection 的重试用：每轮都能拿到最新地址/适配器
@@ -100,10 +121,15 @@ class BraviaTheatreClient:
         self._on_link_down = on_link_down
         self._closing = False
         self._address = address
+        self._connect_timeout = max(10.0, min(float(connect_timeout), 30.0))
         self._client = None
         self._parser = FrameParser()
         self._seq = 0
+        self._ack_seq = 1
+        self._request_ack = asyncio.Event()
+        self._waiting_for_ack = False
         self._lock = asyncio.Lock()
+        self._request_lock = asyncio.Lock()
         self._info: dict[str, str] = {}
         self.states: dict[str, object] = {}
         self.capabilities: dict[str, dict] = {}
@@ -122,18 +148,23 @@ class BraviaTheatreClient:
             raise BraviaTheatreError("bleak-retry-connector is missing")
 
         self._parser = FrameParser()  # drop anything left over from the previous session
+        self._seq = 0
+        self._ack_seq = 1
+        self._request_ack.clear()
+        self._waiting_for_ack = False
         self._encrypted = False
         self._logged = 0
 
         try:
             client = await establish_connection(
-                BleakClientWithServiceCache,
+                _TimedBleakClientWithServiceCache,
                 device,
                 self._address or device.address,
                 disconnected_callback=self._on_disconnect,
                 max_attempts=1,
                 use_services_cache=True,
-                timeout=CONNECT_TIMEOUT,
+                pair=True,
+                connect_timeout=self._connect_timeout,
                 **self._retry_kwargs(),
             )
         except (BleakError, asyncio.TimeoutError, OSError) as err:
@@ -207,6 +238,7 @@ class BraviaTheatreClient:
 
     def _on_disconnect(self, _client) -> None:
         self._encrypted = False
+        self._request_ack.set()
         _LOGGER.debug("speaker disconnected")
         if not self._closing and self._on_link_down is not None:
             # 主动断开（换连接、退出）不算，只有意外断链才触发快速重连
@@ -287,21 +319,76 @@ class BraviaTheatreClient:
 
     # ------------------------------------------------------------- transport
     async def _send(self, msgid: int, body: bytes = b"") -> None:
-        frame = build_frame(msgid, body, self._seq)
-        self._seq = (self._seq + 1) & 0xFF
-        async with self._lock:
-            for offset in range(0, len(frame), CHUNK):
-                await self._client.write_gatt_char(
-                    CH_WRITE, frame[offset : offset + CHUNK], response=False
-                )
-                await asyncio.sleep(0.02)
+        async with self._request_lock:
+            seq = self._seq
+            async with self._lock:
+                client = self._client
+                if client is None or not client.is_connected:
+                    raise BraviaTheatreError("cannot send Tandem request: GATT is disconnected")
+                frame = build_frame(msgid, body, seq)
+                _LOGGER.debug("tx msgid=0x%04x type=0x07 seq=%d", msgid, seq)
+                self._request_ack.clear()
+                self._waiting_for_ack = True
+                for offset in range(0, len(frame), CHUNK):
+                    await client.write_gatt_char(
+                        CH_WRITE, frame[offset : offset + CHUNK], response=False
+                    )
+                    await asyncio.sleep(0.02)
+
+            try:
+                await asyncio.wait_for(self._request_ack.wait(), ACK_TIMEOUT)
+            except asyncio.TimeoutError as err:
+                _LOGGER.warning("Tandem ACK timeout: msgid=0x%04x seq=%d", msgid, seq)
+                raise BraviaTheatreError(
+                    f"Tandem ACK timeout for msgid=0x{msgid:04x}, seq={seq}"
+                ) from err
+            finally:
+                self._waiting_for_ack = False
+
+            if not self.connected:
+                raise BraviaTheatreError("GATT disconnected while waiting for Tandem ACK")
+
+    def _queue_ack(self) -> asyncio.Task | None:
+        client = self._client
+        if client is None or not client.is_connected:
+            return None
+        seq = self._ack_seq
+        self._ack_seq ^= 1
+        return asyncio.create_task(self._send_ack(client, seq))
+
+    async def _send_ack(self, client, seq: int) -> None:
+        frame = build_frame(0, seq=seq, mtype=TYPE_ACK)
+        try:
+            async with self._lock:
+                if self._client is not client or not client.is_connected:
+                    return
+                await client.write_gatt_char(CH_WRITE, frame, response=False)
+        except (BleakError, OSError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("failed to send Tandem ACK seq=%d: %s", seq, err)
 
     def _on_notify(self, _sender, data: bytearray) -> None:
-        for mtype, _seq, msgid, body in self._parser.feed(bytes(data)):
+        for mtype, seq, msgid, body in self._parser.feed(bytes(data)):
             if self._logged < 60:
                 self._logged += 1
-                _LOGGER.debug("rx msgid=0x%04x type=0x%02x body=%s", msgid, mtype, body.hex())
-            if mtype == 0x01:  # plain ack, nothing to do
+                _LOGGER.debug(
+                    "rx msgid=0x%04x type=0x%02x seq=%d body=%s",
+                    msgid,
+                    mtype,
+                    seq,
+                    body.hex(),
+                )
+            # The app sends an empty type-0x01 frame for received Tandem frames.
+            ack_task = self._queue_ack()
+            if mtype == TYPE_ACK:
+                # ACK seq carries the next request sequence (the protocol uses
+                # an alternating 0/1 bit, not an incrementing byte counter).
+                self._seq = seq & 1
+                _LOGGER.debug("rx Tandem ACK; next request seq=%d", self._seq)
+                if self._waiting_for_ack:
+                    if ack_task is None:
+                        self._request_ack.set()
+                    else:
+                        ack_task.add_done_callback(lambda _task: self._request_ack.set())
                 continue
             if msgid in (MSG_STATE, MSG_GET_STATES + 1):
                 parsed = parse_states(body)

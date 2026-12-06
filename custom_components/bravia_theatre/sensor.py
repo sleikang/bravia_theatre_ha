@@ -55,7 +55,8 @@ class BraviaTheatreDiagnostic(CoordinatorEntity[BraviaTheatreCoordinator], Senso
             "last_error": self.coordinator.last_error,
             "address": self.coordinator.address,
             "adapter": self.coordinator.adapter,
-            "preferred_source": self.coordinator.preferred_source,
+            "connect_timeout": self.coordinator.connect_timeout,
+            "connection_source": self.coordinator.source,
             "capabilities": self.coordinator.capabilities,
             "info": (client.info if client else {}),
         }

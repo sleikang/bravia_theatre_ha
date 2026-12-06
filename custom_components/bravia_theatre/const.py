@@ -8,23 +8,12 @@ capturing the BLE link: command frame -> device state echo (0x0104).
 DOMAIN = "bravia_theatre"
 MANUFACTURER = "Sony"
 
-# 配置条目里额外记住的两件事：上一次成功的扫描源，和轮换后的地址
-CONF_SOURCE = "source"
 # 用户可指定用哪台适配器/代理连接；auto = 交给 HA 自己挑
 CONF_ADAPTER = "adapter"
+CONF_CONNECT_TIMEOUT = "connect_timeout"
 ADAPTER_AUTO = "auto"
-# 一次"连接窗口"：这段时间内反复重试（每轮重新解析地址/设备），窗口结束才退避
-CONNECT_WINDOW = 40.0
-# 链路层不应答的地址（多半是代理缓存重放出来的旧 RPA）冷却多久不再优先尝试
-DEAD_TTL = 900.0
-
-# 广播在场判定：只有最近这段时间内真收到过广播才算"醒着"。
-# HA 会把过期广播留在发现表里几十分钟，只判断"表里有没有"会把关机设备当成醒的。
-PRESENCE_FRESH = 180
-# 兼容旧名（诊断/文档里还引用过）
-PRESENCE_MAX_AGE = PRESENCE_FRESH
-# 断线重连退避（秒），到顶后固定
-BACKOFF = (30, 60, 120, 300, 600)
+# 每个候选地址的单次 GATT 连接上限（秒）。HA 建议不少于 10 秒。
+CONNECT_TIMEOUT = 12.0
 # 轮询间隔（秒）
 UPDATE_INTERVAL = 30
 
@@ -123,5 +112,3 @@ POLL_CODES = list(SELECTS) + list(SWITCHES) + list(NUMBERS) + [CAP_VOLUME, CAP_M
 
 # 会话建立后 App 固定补发一次 Ae=1（订阅/使能标志），照抄可让设备开始推送
 CAP_SESSION_ENABLE = "Ae"
-
-CONNECT_TIMEOUT = 12.0

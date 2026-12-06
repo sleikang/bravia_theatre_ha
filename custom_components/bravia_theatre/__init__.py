@@ -9,7 +9,13 @@ from homeassistant.const import CONF_ADDRESS, Platform
 from homeassistant.core import HomeAssistant
 
 from .client import BraviaTheatreError
-from .const import ADAPTER_AUTO, CONF_ADAPTER, DOMAIN
+from .const import (
+    ADAPTER_AUTO,
+    CONF_ADAPTER,
+    CONF_CONNECT_TIMEOUT,
+    CONNECT_TIMEOUT,
+    DOMAIN,
+)
 from .coordinator import BraviaTheatreCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -40,15 +46,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    # data 里的地址/上次成功的代理会随连接变化被写回，那种改动不该触发重载，
-    # 只有"用哪台适配器"这个选项变了才重建会话。
+    # data 里的轮换地址会随连接变化被写回，那种改动不该触发重载，
+    # 连接方式或单地址超时变更时重建会话。
     coordinator = (hass.data.get(DOMAIN) or {}).get(entry.entry_id)
     wanted = (
         entry.options.get(CONF_ADAPTER)
         or entry.data.get(CONF_ADAPTER)
         or ADAPTER_AUTO
     )
-    if coordinator is not None and coordinator.adapter == wanted:
+    wanted_timeout = float(
+        entry.options.get(CONF_CONNECT_TIMEOUT)
+        or entry.data.get(CONF_CONNECT_TIMEOUT)
+        or CONNECT_TIMEOUT
+    )
+    if (
+        coordinator is not None
+        and coordinator.adapter == wanted
+        and coordinator.connect_timeout == wanted_timeout
+    ):
         return
     await hass.config_entries.async_reload(entry.entry_id)
 

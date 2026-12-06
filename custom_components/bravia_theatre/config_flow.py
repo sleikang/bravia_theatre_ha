@@ -10,14 +10,21 @@ import voluptuous as vol
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
     async_ble_device_from_address,
+    async_current_scanners,
     async_discovered_service_info,
-    async_scanner_devices_by_address,
 )
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import callback
 
-from .const import ADAPTER_AUTO, CONF_ADAPTER, DOMAIN, SVC_TANDEM
+from .const import (
+    ADAPTER_AUTO,
+    CONF_ADAPTER,
+    CONF_CONNECT_TIMEOUT,
+    CONNECT_TIMEOUT,
+    DOMAIN,
+    SVC_TANDEM,
+)
 from .identity import family_of, identity_of, looks_like, name_of
 
 _LOGGER = logging.getLogger(__name__)
@@ -37,55 +44,20 @@ def _belongs(info: Any, addresses: list[str], names: set[str]) -> bool:
 
 
 def adapter_choices(hass: Any, entry: ConfigEntry, current: str) -> dict[str, str]:
-    """列出"能连到这台回音壁"的适配器/代理，供下拉框选。
+    """列出 HA 当前注册的全部蓝牙扫描器，不要求已发现回音壁广播。
 
     source 是适配器的 MAC（主机自带蓝牙是本地适配器地址，ESP32 代理是它自己的地址）。
-    标签带上信号强度，方便一眼看出哪台是真扫得到、哪台只是缓存里还留着。
     """
     choices: dict[str, str] = {}
-    coordinator = (hass.data.get(DOMAIN) or {}).get(entry.entry_id)
-    names: set[str] = {entry.title.upper()}
-    ident = (entry.data.get("ident") or "").upper()
-    if ident:
-        names.add(ident.split("|")[-1])
-    addresses: list[str] = []
-    for addr in [entry.data.get(CONF_ADDRESS), getattr(coordinator, "address", None)]:
-        if addr and addr not in addresses:
-            addresses.append(addr)
-    if coordinator is not None:
-        for addr in list(getattr(coordinator, "aliases", []) or []):
-            if addr and addr not in addresses:
-                addresses.append(addr)
-
-    # 1) 广播视角：谁真的扫到了这台机器（含还没写回条目的新地址）
-    labels: dict[str, str] = {}
-    for info in async_discovered_service_info(hass, connectable=True):
-        source = getattr(info, "source", None)
-        if not source or not _belongs(info, addresses, names):
+    for scanner in async_current_scanners(hass):
+        source = getattr(scanner, "source", None)
+        if not source:
             continue
-        rssi = getattr(info, "rssi", None)
-        labels[source] = f"{source}  {rssi}dBm" if isinstance(rssi, int) else source
-
-    # 2) 可连接句柄视角：补上适配器/代理自己的名字
-    scanner_names: dict[str, str] = {}
-    for addr in addresses:
-        try:
-            items = async_scanner_devices_by_address(hass, addr, connectable=True)
-        except (KeyError, AttributeError):  # pragma: no cover - defensive
-            items = []
-        for item in items:
-            source = getattr(item.scanner, "source", None)
-            if not source:
-                continue
-            scanner_names[source] = getattr(item.scanner, "name", None) or ""
-
-    for source in set(labels) | set(scanner_names):
-        detail = labels.get(source, source)
-        name = scanner_names.get(source) or ""
-        choices[source] = f"{name}（{detail}）" if name else detail
+        name = getattr(scanner, "name", None) or ""
+        choices[source] = f"{name}（{source}）" if name else source
 
     if current != ADAPTER_AUTO and current not in choices:
-        choices[current] = f"{current}（当前设置，暂时没看到广播）"
+        choices[current] = f"{current}（当前未连接）"
     return choices
 
 
@@ -194,9 +166,21 @@ class BraviaTheatreOptionsFlow(OptionsFlow):
             or entry.data.get(CONF_ADAPTER)
             or ADAPTER_AUTO
         )
+        current_timeout = float(
+            entry.options.get(CONF_CONNECT_TIMEOUT)
+            or entry.data.get(CONF_CONNECT_TIMEOUT)
+            or CONNECT_TIMEOUT
+        )
         if user_input is not None:
+            self._pending_timeout = user_input[CONF_CONNECT_TIMEOUT]
             if user_input["mode"] == MODE_AUTO:
-                return self.async_create_entry(title="", data={CONF_ADAPTER: ADAPTER_AUTO})
+                return self.async_create_entry(
+                    title="",
+                    data={
+                        CONF_ADAPTER: ADAPTER_AUTO,
+                        CONF_CONNECT_TIMEOUT: self._pending_timeout,
+                    },
+                )
             return await self.async_step_adapter()
         return self.async_show_form(
             step_id="init",
@@ -210,6 +194,11 @@ class BraviaTheatreOptionsFlow(OptionsFlow):
                             MODE_AUTO: "HA 自动选择",
                             MODE_ADAPTER: "指定蓝牙适配器",
                         }
+                    ),
+                    vol.Required(
+                        CONF_CONNECT_TIMEOUT, default=current_timeout
+                    ): vol.All(
+                        vol.Coerce(float), vol.Range(min=10.0, max=30.0)
                     ),
                 }
             ),
@@ -227,7 +216,13 @@ class BraviaTheatreOptionsFlow(OptionsFlow):
         choices = adapter_choices(self.hass, entry, current)
         if user_input is not None:
             return self.async_create_entry(
-                title="", data={CONF_ADAPTER: user_input[CONF_ADAPTER]}
+                title="",
+                data={
+                    CONF_ADAPTER: user_input[CONF_ADAPTER],
+                    CONF_CONNECT_TIMEOUT: getattr(
+                        self, "_pending_timeout", CONNECT_TIMEOUT
+                    ),
+                },
             )
         if not choices:
             return self.async_abort(reason="no_adapters_found")
